@@ -73,7 +73,7 @@
     border-top-color:var(--primary);animation:spin .8s linear infinite;flex:0 0 18px}
   @keyframes spin{to{transform:rotate(360deg)}}
   .error-box{display:none;margin-top:14px;background:var(--red-soft);border:1px solid #fecaca;color:#991b1b;
-    border-radius:12px;padding:12px 14px;font-size:.86rem;white-space:pre-line}
+    border-radius:12px;padding:12px 14px;font-size:.86rem;white-space:pre-line;overflow-wrap:anywhere;word-break:break-word}
   .error-box.show{display:block}
   .cache-card{display:none;margin-top:14px;border:1px dashed var(--primary-border);background:var(--primary-soft);
     border-radius:12px;padding:12px 14px;font-size:.85rem}
@@ -312,7 +312,7 @@ Pertanyaan 2? | *Jawaban benar | Pilihan B | Pilihan C</pre>
         <button id="btn-paste-start" class="btn btn-ghost" type="button">Gunakan Teks Ini</button>
       </details>
 
-      <p class="proxy-note">Data diambil dari pastebin.com melalui proxy CORS: <b>api.allorigins.win</b></p>
+      <p class="proxy-note">Pengambilan data pastebin: <b>proxy server sendiri</b> (/api/proxy — aktif saat di-deploy ke Vercel dengan folder api/) &rarr; allorigins &rarr; codetabs</p>
     </div>
   </div>
 </section>
@@ -710,13 +710,33 @@ var DURATION_SEC = 60 * 60;            // timer 60 menit
 var PASTEBIN_BASE = "https://pastebin.com/raw/";
 var LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
-/* Proxy CORS — allorigins adalah proxy utama (sesuai permintaan), sisanya fallback. */
-var PROXIES = [
-  { label: "allorigins",        build: function(u){ return "https://api.allorigins.win/raw?url="  + encodeURIComponent(u); } },
-  { label: "allorigins (get)",  build: function(u){ return "https://api.allorigins.win/get?url="  + encodeURIComponent(u); },
+/* Pengambilan data pastebin — 2 lapis (struktur diadopsi dari mekanisme Quiz Master):
+
+   Lapis 1 — proxy server sendiri: /api/proxy (serverless Vercel, hanya ada bila
+   folder api/ ikut di-deploy). Respons WAJIB berheader X-Banksoal-Proxy: 1, sehingga
+   halaman statik 404 / SPA-fallback yang kebetulan balas 200 tidak pernah salah
+   dibaca sebagai teks soal. HTTP 4xx dari fungsi sendiri dianggap jawaban final
+   (proxy publik hanya akan mengulanginya); 5xx dan "fungsi tidak ada" lanjut ke lapis 2.
+
+   Lapis 2 — proxy publik satu per satu (urutan digeser: yang sukses terakhir
+   diprioritaskan). Respons kosong / HTML / XML dianggap gagal → lanjut proxy berikutnya.
+
+   Catatan Des 2026 (diuji langsung): corsproxy.io kini wajib API key (403 keyless)
+   dan r.jina.ai kini 401 tanpa kunci — keduanya dihapus dari daftar.
+   Fetch langsung ke pastebin TIDAK dipakai sebagai lapis awal: pastebin tidak
+   mengirim header CORS (diverifikasi via curl -I), jadi direct-fetch hanya
+   menambah latensi sebelum gagal di browser. */
+var PROXY_MARKER = "X-Banksoal-Proxy";
+var SERVER_PROXY = {
+  label: "server sendiri",
+  build: function(u){ return "api/proxy?url=" + encodeURIComponent(u); },
+  timeout: 12000
+};
+var PUBLIC_PROXIES = [
+  { label: "allorigins",        build: function(u){ return "https://api.allorigins.win/raw?url="  + encodeURIComponent(u); }, timeout: 15000 },
+  { label: "allorigins (get)",  build: function(u){ return "https://api.allorigins.win/get?url="  + encodeURIComponent(u); }, timeout: 15000,
                                  jsonPath: function(d){ return d && d.contents; } },
-  { label: "codetabs",          build: function(u){ return "https://api.codetabs.com/v1/proxy?quest=" + encodeURIComponent(u); } },
-  { label: "corsproxy.io",      build: function(u){ return "https://corsproxy.io/?url=" + encodeURIComponent(u); } }
+  { label: "codetabs",          build: function(u){ return "https://api.codetabs.com/v1/proxy?quest=" + encodeURIComponent(u); }, timeout: 15000 }
 ];
 
 function extractCode(input){
@@ -746,7 +766,8 @@ function parseQuiz(raw){
       line = fence[2].trim();
       if (!line) continue;
     }
-    if (!title && /^title\s*:/i.test(line)){
+    // Title terakhir yang menang (melindungi dari wrapper "Title:" milik reader seperti r.jina.ai)
+    if (/^title\s*:/i.test(line)){
       title = line.replace(/^title\s*:/i, "").trim();
       continue;
     }
@@ -827,19 +848,44 @@ function fetchWithTimeout(url, ms){
   return fetch(url, { signal: ctrl.signal }).finally(function(){ clearTimeout(t); });
 }
 
-function fetchQuizText(onStatus){
-  var target = PASTEBIN_BASE + state.meta.code;
-  var chain = PROXIES.slice().sort(function(a, b){
+/* Lapis 1: serverless sendiri (same-origin). Tanda header X-Banksoal-Proxy: 1
+   membedakan "fungsi ada dan menjawab" dari "hosting statik tanpa folder api/". */
+function fetchViaServer(target){
+  return fetchWithTimeout(SERVER_PROXY.build(target), SERVER_PROXY.timeout).then(function(res){
+    if (res.headers.get(PROXY_MARKER) !== "1"){
+      var miss = new Error("tidak terpasang (hosting tanpa folder api/)");
+      miss.kind = "proxy-missing";
+      throw miss;
+    }
+    if (!res.ok){
+      var err = new Error("HTTP " + res.status);
+      err.status = res.status;
+      err.kind = (res.status >= 500) ? "network" : "http";
+      throw err;
+    }
+    return res.text();
+  }, function(){
+    var miss = new Error("tidak terjangkau (bukan deploy Vercel dengan folder api/)");
+    miss.kind = "proxy-missing";
+    throw miss;
+  });
+}
+
+/* Lapis 2: proxy publik, satu percobaan per proxy. Respons kosong / halaman
+   HTML / XML dianggap gagal dan proxy berikutnya mendapat giliran. */
+function fetchViaProxies(target, onStatus, errors){
+  var chain = PUBLIC_PROXIES.slice().sort(function(a, b){
     return (b.label === state.lastProxy ? 1 : 0) - (a.label === state.lastProxy ? 1 : 0);
   });
-  var errors = [];
   var attempt = function(idx){
     if (idx >= chain.length){
-      return Promise.reject(new Error("Gagal mengambil data lewat semua proxy.\n" + errors.join("\n")));
+      var e = new Error("Gagal mengambil data lewat semua proxy.\n" + errors.join("\n"));
+      e.kind = "proxy-failed";
+      return Promise.reject(e);
     }
     var p = chain[idx];
     if (onStatus) onStatus("Mengambil via proxy " + p.label + " (" + (idx + 1) + "/" + chain.length + ")…");
-    return fetchWithTimeout(p.build(target), 20000).then(function(res){
+    return fetchWithTimeout(p.build(target), p.timeout).then(function(res){
       if (!res.ok) throw new Error("HTTP " + res.status);
       var textP = res.text();
       if (p.jsonPath){
@@ -850,7 +896,12 @@ function fetchQuizText(onStatus){
       }
       return textP;
     }).then(function(text){
-      var parsed = parseQuiz(text);
+      var t = String(text == null ? "" : text).trim();
+      // Tolak respons kosong / halaman HTML / XML
+      if (!t || /^\s*(?:<!doctype html|<html|<\?xml)/i.test(t)){
+        throw new Error("respons kosong/bukan teks (halaman HTML)");
+      }
+      var parsed = parseQuiz(t);
       if (parsed.questions.length === 0) throw new Error("Isi paste bukan format soal yang dikenali.");
       state.lastProxy = p.label;
       safeStore("simlat_proxy", { label: p.label });
@@ -862,6 +913,31 @@ function fetchQuizText(onStatus){
     });
   };
   return attempt(0);
+}
+
+/* Orkestrasi 2 lapis. server sendiri dulu; gagal → proxy publik.
+   - "parse": teks berhasil diambil tetapi bukan soal → stop, jangan buang waktu
+     ke proxy publik (mereka akan mengembalikan teks yang sama).
+   - "http" (4xx dari fungsi sendiri, bermarker) → jawaban final dari sumber. */
+function fetchQuizText(onStatus){
+  var target = PASTEBIN_BASE + state.meta.code;
+  var errors = [];
+  var done = function(text){
+    var t = String(text == null ? "" : text).trim();
+    var parsed = parseQuiz(t);
+    if (parsed.questions.length === 0){
+      var e = new Error("Isi paste bukan format soal yang dikenali.");
+      e.kind = "parse";
+      throw e;
+    }
+    return { raw: text, parsed: parsed };
+  };
+  return fetchViaServer(target).then(done).catch(function(serverErr){
+    if (serverErr && (serverErr.kind === "parse" || serverErr.kind === "http")) throw serverErr;
+    var msg = (serverErr && serverErr.name === "AbortError") ? "timeout" : (serverErr && serverErr.message ? serverErr.message : "gagal");
+    errors.push("- " + SERVER_PROXY.label + ": " + msg);
+    return fetchViaProxies(target, onStatus, errors);
+  });
 }
 
 /* ================= Alur mulai ================= */
@@ -1195,7 +1271,11 @@ function init(){
       })
       .catch(function(e){
         hideStatus();
-        showError(e.message + "\n\nTips: jika semua proxy gagal (jaringan memblokir), gunakan opsi \"Tempel teks soal di sini\" di bagian bawah.");
+        if (e && e.kind === "parse"){
+          showError(e.message + "\n\nKode sudah ditemukan, tetapi isinya bukan soal yang dikenali. Pastikan paste berformat: \"Pertanyaan | opsi | *opsi benar | opsi\" (tanda * pada jawaban benar). Tanda * hanya untuk 1 jawaban benar per baris soal.");
+        } else {
+          showError(e.message + "\n\nTips:\n1. Webapp di-deploy ke Vercel? Sertakan folder api/ (proxy serverless) dari paket banksoal-vercel lalu redeploy, sehingga data diambil lewat server sendiri tanpa proxy publik. Tes: buka <domain-anda>/api/proxy?url=https://pastebin.com/raw/KODE\n2. Atau gunakan opsi \"Tempel teks soal di sini\" di bagian bawah.\n3. Atau mulai dari cache offline bila tersedia.");
+        }
       })
       .finally(function(){
         hideStatus();
